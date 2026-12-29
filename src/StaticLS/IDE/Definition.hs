@@ -60,7 +60,7 @@ getDefinition path lineCol = do
       | ".yesodroutes" `isSuffixOf` fp ->
           getYesodRoutesDefinition path lineCol
     _ -> do
-      hieDef <- getHieDefinition nameToWorkspaceLocation path lineCol
+      hieDef <- getHieDefinition (nameToWorkspaceLocation path) path lineCol
       arboristDef <- getArboristDefinition path lineCol
       case (hieDef, arboristDef) of
         -- Files outside the workspace come last because hiedb can point into an
@@ -194,16 +194,24 @@ nameToLocation name = do
   hieLocation <- nameToHieLocation name
   if null hieLocation then nameToHieDbLocation name else pure hieLocation
 
--- | Like 'nameToLocation', but only use hiedb for files in the workspace.
-nameToWorkspaceLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
-nameToWorkspaceLocation name = do
+-- | Like 'nameToLocation', but only use hiedb for files in the workspace. The
+-- path is that of the file the name is used in.
+nameToWorkspaceLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => AbsPath -> HieView.Name.Name -> m [FileLcRange]
+nameToWorkspaceLocation path name = do
   hieLocation <- nameToHieLocation name
-  if null hieLocation
+  -- When each module is compiled separately, the .hie file can give the place
+  -- where a record field is used as the place where it is defined.
+  isUseSite <-
+    if any (\fileLc -> fileLc.path == path) hieLocation
+      then maybe False (/= path) <$> runMaybeT (modToSrcFile =<< MaybeT (pure $ HieView.Name.getModuleName name))
+      else pure False
+  if null hieLocation || isUseSite
     then do
       wsRoot <- (.wsRoot) <$> getStaticEnv
       let directories = splitDirectories . Path.toFilePath
           inWorkspace fileLc = directories wsRoot `isPrefixOf` directories fileLc.path
-      filter inWorkspace <$> nameToHieDbLocation name
+      hieDbLocation <- filter inWorkspace <$> nameToHieDbLocation name
+      pure $ if null hieDbLocation then hieLocation else hieDbLocation
     else pure hieLocation
 
 -- | Use the source span that the .hie file records for the name.

@@ -1,11 +1,22 @@
+{-# LANGUAGE QuasiQuotes #-}
+
 module StaticLS.IDE.DefinitionSpec (spec) where
 
 import Control.Monad.IO.Class (liftIO)
+import Data.IntMap.Strict qualified as IntMap
+import Data.LineColRange (LineColRange (..))
+import Data.Map.Strict qualified as Map
+import Data.Path qualified as Path
+import Data.Rope qualified as Rope
+import Data.Text (Text)
+import NeatInterpolation
 import StaticLS.IDE.Definition
+import StaticLS.IDE.FileWith (FileWith' (..))
 import StaticLS.Monad
 import StaticLS.StaticEnv.Options
 import Test.Hspec
 import TestImport qualified as Test
+import TestImport.Compilation qualified as Test
 import TestImport.TestData qualified as Test
 
 spec :: Spec
@@ -73,3 +84,71 @@ spec = do
           }
         Test.myFunRef1TdiAndPosition
         (pure [])
+
+  -- @0 marks the use in Use.hs, and @0 in Lib.hs marks the definition.
+  let checkSeparate :: String -> Text -> Text -> Spec
+      checkSeparate name lib use =
+        it name $ do
+          let libPath = "src/Lib.hs"
+              usePath = "src/Use.hs"
+          Test.setupSeparateCompilation "DefinitionSpec" [(libPath, lib), (usePath, use)] \dir sources -> do
+            let marked path =
+                  let (text, placeholders) = sources Map.! (dir Path.</> path)
+                   in Rope.posToLineCol (Rope.fromText text) (placeholders IntMap.! 0)
+            defns <- getDefinition (dir Path.</> usePath) (marked usePath)
+            liftIO $ [(defn.path, defn.loc.start) | defn <- defns] `shouldContain` [(dir Path.</> libPath, marked libPath)]
+
+  describe "Modules compiled separately" $ do
+    checkSeparate
+      "finds a function"
+      [trimming|
+      module Lib where
+
+      foo :: Int
+      @0foo = 1
+      |]
+      [trimming|
+      module Use where
+
+      import Lib
+
+      bar :: Int
+      bar = @0foo
+      |]
+
+    checkSeparate
+      "finds the class of a method in an instance"
+      [trimming|
+      module Lib where
+
+      class Shape a where
+        @0area :: a -> Int
+      |]
+      [trimming|
+      module Use where
+
+      import Lib
+
+      data Square = Square
+
+      instance Shape Square where
+        @0area _ = 1
+      |]
+
+    checkSeparate
+      "finds a record field where a record is built"
+      [trimming|
+      module Lib where
+
+      data Config = Config
+        { @0port :: Int
+        }
+      |]
+      [trimming|
+      module Use where
+
+      import Lib
+
+      config :: Config
+      config = Config {@0port = 1}
+      |]

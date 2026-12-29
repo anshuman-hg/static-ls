@@ -55,7 +55,25 @@ setupCompilation ::
   [(RelPath, Text)] ->
   (AbsPath -> Map AbsPath (Text, IntMap Pos) -> StaticLsM a) ->
   IO a
-setupCompilation prefix sourceFiles act = do
+setupCompilation = setupCompilationWith pure
+
+-- | Compile each file on its own, in path order, as buck2 does. Names imported
+-- from the other files then have no usable source span in the .hie files.
+setupSeparateCompilation ::
+  Text ->
+  [(RelPath, Text)] ->
+  (AbsPath -> Map AbsPath (Text, IntMap Pos) -> StaticLsM a) ->
+  IO a
+setupSeparateCompilation = setupCompilationWith (map (\path -> ["-c", path]))
+
+-- | The first argument splits the source files into the arguments of each ghc run.
+setupCompilationWith ::
+  ([FilePath] -> [[String]]) ->
+  Text ->
+  [(RelPath, Text)] ->
+  (AbsPath -> Map AbsPath (Text, IntMap Pos) -> StaticLsM a) ->
+  IO a
+setupCompilationWith ghcRuns prefix sourceFiles act = do
   let stringHash = prefix <> "\n\n" <> T.concat (map (\(p, t) -> T.pack (Path.toFilePath p) <> "\n\n" <> t <> "\n\n") sourceFiles)
   let md5Hash = MD5.hash (T.Encoding.encodeUtf8 stringHash)
   let md5Path = T.unpack $ "test_" <> T.concat ((T.pack . show) <$> B.unpack md5Hash)
@@ -71,16 +89,16 @@ setupCompilation prefix sourceFiles act = do
     pure (absPath, t)
   let paths = map fst absSources
   let args =
-        (map Path.toFilePath paths)
-          ++ [ "-fwrite-ide-info"
-             , "-fdefer-type-errors"
-             , "-hiedir"
-             , ".hiefiles"
-             , "-hidir"
-             , ".hifiles"
-             ]
-  let proc = Process.proc "cabal" (["exec", "ghc", "--"] ++ args) & Process.setWorkingDir (Path.toFilePath dir)
-  Process.runProcess_ proc
+        [ "-fwrite-ide-info"
+        , "-fdefer-type-errors"
+        , "-hiedir"
+        , ".hiefiles"
+        , "-hidir"
+        , ".hifiles"
+        ]
+  for_ (ghcRuns (map Path.toFilePath paths)) \files -> do
+    let proc = Process.proc "cabal" (["exec", "ghc", "--"] ++ files ++ args) & Process.setWorkingDir (Path.toFilePath dir)
+    Process.runProcess_ proc
   TestImport.HieDb.indexHieFilesIn
     (Path.toFilePath dir </> ".hiefiles")
     (Path.toFilePath dir </> ".hiedb")
