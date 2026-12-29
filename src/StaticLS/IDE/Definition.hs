@@ -15,7 +15,7 @@ import Data.Char (isSpace)
 import Data.LineCol (LineCol (..))
 import Data.LineColRange (LineColRange (..))
 import Data.LineColRange qualified as LineColRange
-import Data.List (isSuffixOf)
+import Data.List (isPrefixOf, isSuffixOf)
 import Data.Maybe qualified as Maybe
 import Data.Path (AbsPath)
 import Data.Path qualified as FilePath
@@ -47,6 +47,7 @@ import StaticLS.Logger
 import StaticLS.StaticEnv
 import System.Directory (doesFileExist)
 import System.Directory qualified as Directory
+import System.FilePath (splitDirectories)
 
 getDefinition ::
   (MonadIde m, MonadIO m) =>
@@ -59,11 +60,11 @@ getDefinition path lineCol = do
       | ".yesodroutes" `isSuffixOf` fp ->
           getYesodRoutesDefinition path lineCol
     _ -> do
-      hieDef <- getHieDefinition nameToHieLocation path lineCol
+      hieDef <- getHieDefinition nameToWorkspaceLocation path lineCol
       arboristDef <- getArboristDefinition path lineCol
       case (hieDef, arboristDef) of
-        -- hiedb comes last because it can point into an indexed dependency's
-        -- copy of a file where arborist finds the workspace's own.
+        -- Files outside the workspace come last because hiedb can point into an
+        -- indexed dependency's copy of a file where arborist finds our own.
         ([], []) -> getHieDefinition nameToHieDbLocation path lineCol
         ([], _) -> pure arboristDef
         _ -> pure hieDef
@@ -193,6 +194,18 @@ nameToLocation name = do
   hieLocation <- nameToHieLocation name
   if null hieLocation then nameToHieDbLocation name else pure hieLocation
 
+-- | Like 'nameToLocation', but only use hiedb for files in the workspace.
+nameToWorkspaceLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
+nameToWorkspaceLocation name = do
+  hieLocation <- nameToHieLocation name
+  if null hieLocation
+    then do
+      wsRoot <- (.wsRoot) <$> getStaticEnv
+      let directories = splitDirectories . Path.toFilePath
+          inWorkspace fileLc = directories wsRoot `isPrefixOf` directories fileLc.path
+      filter inWorkspace <$> nameToHieDbLocation name
+    else pure hieLocation
+
 -- | Use the source span that the .hie file records for the name.
 nameToHieLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
 nameToHieLocation name = fmap (fromMaybe []) <$> runMaybeT $ do
@@ -261,6 +274,9 @@ defRowToLocation defRow = do
       hieFilePath = defRow.defSrc
   hieFilePath <- Path.filePathToAbs hieFilePath
   file <- hieFilePathToSrcFilePath hieFilePath
+  -- A dependency's .hie file can record a path relative to its own source tree.
+  exists <- liftIO $ doesFileExist (Path.toFilePath file)
+  Monad.guard exists
   pure $ FileWith file range
 
 persistentModelNameToFileLc :: (MonadIde m, MonadIO m) => Text -> m (Maybe FileLcRange)
