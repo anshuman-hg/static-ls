@@ -13,6 +13,7 @@ import Control.Monad.Extra (mapMaybeM)
 import Control.Monad.Reader
 import Data.Char (isSpace)
 import Data.LineCol (LineCol (..))
+import Data.LineColRange (LineColRange (..))
 import Data.LineColRange qualified as LineColRange
 import Data.List (isSuffixOf)
 import Data.Maybe qualified as Maybe
@@ -58,12 +59,14 @@ getDefinition path lineCol = do
       | ".yesodroutes" `isSuffixOf` fp ->
           getYesodRoutesDefinition path lineCol
     _ -> do
-      hieDef <- getHieDefinition path lineCol
+      hieDef <- getHieDefinition nameToHieLocation path lineCol
       arboristDef <- getArboristDefinition path lineCol
-      pure $
-        case hieDef of
-          [] -> arboristDef
-          _ -> hieDef
+      case (hieDef, arboristDef) of
+        -- hiedb comes last because it can point into an indexed dependency's
+        -- copy of a file where arborist finds the workspace's own.
+        ([], []) -> getHieDefinition nameToHieDbLocation path lineCol
+        ([], _) -> pure arboristDef
+        _ -> pure hieDef
 
 getYesodRoutesDefinition :: (MonadIde m, MonadIO m) => AbsPath -> LineCol -> m [FileLcRange]
 getYesodRoutesDefinition path lineCol = do
@@ -112,10 +115,11 @@ getArboristDefinition path lineCol = do
 
 getHieDefinition ::
   (MonadIde m, MonadIO m) =>
+  (HieView.Name.Name -> m [FileLcRange]) ->
   AbsPath ->
   LineCol ->
   m [FileLcRange]
-getHieDefinition path lineCol = do
+getHieDefinition locateName path lineCol = do
   pos <- lineColToPos path lineCol
   throwIfInThSplice "getDefinition" path pos
   hs <- getHaskell path
@@ -142,14 +146,13 @@ getHieDefinition path lineCol = do
       convertedFileLcs <- traverse convertPersistentModelFileLc fileLcs
       pure $ concat convertedFileLcs
  where
-  identifierToLocation :: (MonadIde m, MonadIO m) => HieView.Identifier -> m [FileLcRange]
   identifierToLocation ident = do
     hieLcRanges <- case ident of
       HieView.IdentModule modName -> do
         res <- modToLocation modName
         pure $ maybeToList res
       HieView.IdentName name -> do
-        nameToLocation name
+        locateName name
     hieFileLcToFileLcParallel hieLcRanges
 
   modToLocation :: (HasStaticEnv m, HasLogger m, MonadIO m) => HieView.ModuleName -> m (Maybe FileLcRange)
@@ -186,7 +189,13 @@ getTypeDefinition path lineCol = do
 -- See: https://hackage.haskell.org/package/ghcide-1.10.0.0/docs/src/Development.IDE.Spans.AtPoint.html#nameToLocation
 -- for original code
 nameToLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
-nameToLocation name = fmap (fromMaybe []) <$> runMaybeT $ do
+nameToLocation name = do
+  hieLocation <- nameToHieLocation name
+  if null hieLocation then nameToHieDbLocation name else pure hieLocation
+
+-- | Use the source span that the .hie file records for the name.
+nameToHieLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
+nameToHieLocation name = fmap (fromMaybe []) <$> runMaybeT $ do
   case HieView.Name.getFileRange name of
     Just hieRange
       | let pathFromHie = (Path.toFilePath hieRange.path)
@@ -217,6 +226,42 @@ nameToLocation name = fmap (fromMaybe []) <$> runMaybeT $ do
   checkFileRange fileRange = do
     exists <- doesFileExist (Path.toFilePath fileRange.path)
     return $ if exists then Just fileRange else Nothing
+
+-- | Look the name up in hiedb. The .hie file has no usable source span when the
+-- definition is in an external package, or when each module was compiled
+-- separately (e.g. by buck2).
+nameToHieDbLocation :: (HasCallStack, HasStaticEnv m, MonadIO m, HasLogger m) => HieView.Name.Name -> m [FileLcRange]
+nameToHieDbLocation name = fmap (fromMaybe []) <$> runMaybeT $ do
+  modName <- MaybeT $ pure $ HieView.Name.getModule name
+  rows <- runHieDbMaybeT $ \hieDb -> do
+    sameUnit <- hieDbFindDef hieDb name modName (HieView.Name.getUnit name)
+    -- The index can have been built with different unit ids than this .hie file.
+    if null sameUnit then hieDbFindDef hieDb name modName Nothing else pure sameUnit
+  lift $ mapMaybeM (runMaybeT . defRowToLocation) rows
+
+-- | The module is required so that sqlite can look it up by index: with an
+-- optional module it scans the whole defs table on every call.
+hieDbFindDef :: HieDb -> HieView.Name.Name -> Text -> Maybe Text -> IO [HieDb.DefRow]
+hieDbFindDef conn name modName unit =
+  SQL.queryNamed
+    (HieDb.getConn conn)
+    "SELECT defs.* \
+    \FROM defs JOIN mods USING (hieFile) \
+    \WHERE occ = :occ AND mod = :mod AND (:unit IS NULL OR unit = :unit)"
+    [ ":occ" SQL.:= HieView.Name.toGHCOccName name
+    , ":mod" SQL.:= modName
+    , ":unit" SQL.:= unit
+    ]
+
+defRowToLocation :: (HasCallStack, HasLogger m, HasStaticEnv m, MonadIO m) => HieDb.DefRow -> MaybeT m FileLcRange
+defRowToLocation defRow = do
+  let start = hiedbCoordsToLineCol (defRow.defSLine, defRow.defSCol)
+      end = hiedbCoordsToLineCol (defRow.defELine, defRow.defECol)
+      range = LineColRange start end
+      hieFilePath = defRow.defSrc
+  hieFilePath <- Path.filePathToAbs hieFilePath
+  file <- hieFilePathToSrcFilePath hieFilePath
+  pure $ FileWith file range
 
 persistentModelNameToFileLc :: (MonadIde m, MonadIO m) => Text -> m (Maybe FileLcRange)
 persistentModelNameToFileLc persistentModelName = do
