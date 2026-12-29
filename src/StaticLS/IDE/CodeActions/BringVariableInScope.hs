@@ -10,8 +10,9 @@ import Data.Path (AbsPath)
 import Data.Pos (Pos (..))
 import Data.Range (Range (..))
 import Data.Text qualified as T
+import Hir.Parse qualified as Hir
+import Hir.Types qualified as Hir
 import Language.LSP.Protocol.Types qualified as LSP
-import StaticLS.Hir qualified as Hir
 import StaticLS.IDE.CodeActions.Parse (VariableNotInScopeFixes (..))
 import StaticLS.IDE.CodeActions.Utils (insertAt, quickFix)
 import StaticLS.IDE.Monad (getHaskell, getSourceRope)
@@ -55,7 +56,7 @@ importItem name = case T.uncons name of
 
 -- | Position of the closing paren of the first non-hiding import list of the
 -- module, together with the current contents of that list.
-findImportList :: T.Text -> H.Haskell -> Maybe (Pos, T.Text)
+findImportList :: T.Text -> H.HaskellP -> Maybe (Pos, T.Text)
 findImportList mdl haskell = do
   imports <- fromRight Nothing $ Tree.getImports haskell
   listToMaybe (mapMaybe importListOf imports.imports)
