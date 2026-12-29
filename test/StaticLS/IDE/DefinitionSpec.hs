@@ -9,11 +9,15 @@ import Data.Map.Strict qualified as Map
 import Data.Path qualified as Path
 import Data.Rope qualified as Rope
 import Data.Text (Text)
+import Data.Text.IO qualified as T.IO
+import Database.SQLite.Simple qualified as SQL
 import NeatInterpolation
 import StaticLS.IDE.Definition
 import StaticLS.IDE.FileWith (FileWith' (..))
 import StaticLS.Monad
 import StaticLS.StaticEnv.Options
+import System.Directory qualified as Dir
+import System.FilePath ((</>))
 import Test.Hspec
 import TestImport qualified as Test
 import TestImport.Compilation qualified as Test
@@ -152,3 +156,46 @@ spec = do
       config :: Config
       config = Config {@0port = 1}
       |]
+
+  describe "Files that hiedb points to" $ do
+    let libPath = "src/Lib.hs"
+        usePath = "src/Use.hs"
+        lib =
+          [trimming|
+          module Lib where
+
+          foo :: Int
+          @0foo = 1
+          |]
+        use =
+          [trimming|
+          module Use where
+
+          import Lib
+
+          bar :: Int
+          bar = @0foo
+          |]
+        markedIn sources path =
+          let (text, placeholders) = sources Map.! path
+           in Rope.posToLineCol (Rope.fromText text) (placeholders IntMap.! 0)
+
+    it "prefers the workspace's file to a dependency's copy of it" $ do
+      Test.setupSeparateCompilation "DefinitionSpec-copy" [(libPath, lib), (usePath, use)] \dir sources -> do
+        let libAbs = dir Path.</> libPath
+            useAbs = dir Path.</> usePath
+        liftIO $ do
+          copyDir <- Dir.makeAbsolute (".test_builds" </> "dependency-copy")
+          Dir.createDirectoryIfMissing True copyDir
+          T.IO.writeFile (copyDir </> "Lib.hs") (fst (sources Map.! libAbs))
+          SQL.withConnection (Path.toFilePath dir </> ".hiedb") \conn ->
+            SQL.execute conn "UPDATE mods SET hs_src = ? WHERE mod = 'Lib'" (SQL.Only (copyDir </> "Lib.hs"))
+        defns <- getDefinition useAbs (markedIn sources useAbs)
+        liftIO $ [(defn.path, defn.loc.start) | defn <- defns] `shouldBe` [(libAbs, markedIn sources libAbs)]
+
+    it "skips a file that does not exist" $ do
+      Test.setupSeparateCompilation "DefinitionSpec-missing" [(libPath, lib), (usePath, use)] \dir sources -> do
+        let useAbs = dir Path.</> usePath
+        liftIO $ Dir.removeFile (Path.toFilePath (dir Path.</> libPath))
+        defns <- getDefinition useAbs (markedIn sources useAbs)
+        liftIO $ defns `shouldBe` []
